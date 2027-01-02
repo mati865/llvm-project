@@ -24,6 +24,17 @@ struct NewArchiveMember {
   sys::TimePoint<std::chrono::seconds> ModTime;
   unsigned UID = 0, GID = 0, Perms = 0644;
 
+  // GNU /N:M nested archive reference support for thin archives.
+  // When IsNestedReference is true, this member represents a reference to
+  // a member inside another (inner) archive, written as a /N:M header with
+  // no data payload in the outer (thin) archive. Buf still holds the actual
+  // member data, used only for symbol table extraction.
+  bool IsNestedReference = false;
+  std::string NestedArchivePath;   // Path of the inner archive (as stored in
+                                   // the outer archive's string table).
+  uint64_t NestedMemberOffset = 0; // Offset of the member header inside the
+                                   // inner archive.
+
   NewArchiveMember() = default;
   LLVM_ABI NewArchiveMember(MemoryBufferRef BufRef);
 

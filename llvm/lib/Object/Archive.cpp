@@ -48,6 +48,31 @@ static Error malformedError(Twine Msg) {
                                         object_error::parse_failed);
 }
 
+/// Parses a GNU nested archive reference name of the form /N:M, where N is
+/// the offset of the inner archive's path in the outer archive's string
+/// table and M is the byte offset of the member header inside the inner
+/// archive. Returns std::nullopt if the name is not a nested reference.
+static Expected<std::optional<std::pair<uint64_t, uint64_t>>>
+parseNestedMemberName(StringRef Name) {
+  if (!Name.starts_with("/"))
+    return std::nullopt;
+  StringRef Rest = Name.substr(1).rtrim(' ');
+  size_t ColonPos = Rest.find(':');
+  if (ColonPos == StringRef::npos)
+    return std::nullopt;
+  StringRef NStr = Rest.substr(0, ColonPos);
+  StringRef MStr = Rest.substr(ColonPos + 1);
+  uint64_t N, M;
+  if (NStr.empty() || NStr.getAsInteger(10, N))
+    return malformedError("nested archive reference: invalid string table "
+                          "offset '" +
+                          NStr + "'");
+  if (MStr.empty() || MStr.getAsInteger(10, M))
+    return malformedError("nested archive reference: invalid member offset '" +
+                          MStr + "'");
+  return std::make_pair(N, M);
+}
+
 static Error
 createMemberHeaderParseError(const AbstractArchiveMemberHeader *ArMemHeader,
                              const char *RawHeaderPtr, uint64_t Size) {
@@ -282,6 +307,11 @@ Expected<StringRef> ArchiveMemberHeader::getName(uint64_t Size) const {
     // Some libraries (e.g., arm64rt.lib) from the Windows WDK
     // (version 10.0.22000.0) contain this undocumented special member.
     if (Name == "/<ECSYMBOLS>/")
+      return Name;
+    // GNU nested archive reference (/N:M) in a thin archive. Return the raw
+    // name; Archive::Child::getName() resolves it to the actual member name
+    // inside the referenced inner archive.
+    if (Name.contains(':'))
       return Name;
     // It's a long name.
     // Get the string table offset.
@@ -699,11 +729,196 @@ Expected<uint64_t> Archive::Child::getRawSize() const {
 
 Expected<bool> Archive::Child::isThinMember() const { return Header->isThin(); }
 
+Expected<bool> Archive::Child::isNestedMember() const {
+  // Nested references (/N:M) only occur in thin archives.
+  if (!Parent->isThin())
+    return false;
+  Expected<StringRef> NameOrErr = getRawName();
+  if (!NameOrErr)
+    return NameOrErr.takeError();
+  Expected<std::optional<std::pair<uint64_t, uint64_t>>> ParsedOrErr =
+      parseNestedMemberName(*NameOrErr);
+  if (!ParsedOrErr)
+    return ParsedOrErr.takeError();
+  return ParsedOrErr->has_value();
+}
+
+Expected<Archive::Child> Archive::Child::getNestedMember() const {
+  Expected<StringRef> RawNameOrErr = getRawName();
+  if (!RawNameOrErr)
+    return RawNameOrErr.takeError();
+  Expected<std::optional<std::pair<uint64_t, uint64_t>>> ParsedOrErr =
+      parseNestedMemberName(*RawNameOrErr);
+  if (!ParsedOrErr)
+    return ParsedOrErr.takeError();
+  if (!ParsedOrErr->has_value())
+    return malformedError("not a nested archive reference: '" + *RawNameOrErr +
+                          "'");
+  auto [StringOffset, MemberOffset] = **ParsedOrErr;
+
+  // Look up the inner archive path in the outer archive's string table.
+  StringRef StringTable = Parent->getStringTable();
+  if (StringOffset >= StringTable.size())
+    return malformedError("nested archive reference: string table offset " +
+                          Twine(StringOffset) +
+                          " past the end of the string table");
+
+  StringRef InnerPath;
+  if (Parent->kind() == Archive::K_GNU || Parent->kind() == Archive::K_GNU64) {
+    // GNU string table entries are terminated by "/\n".
+    size_t End = StringTable.find('\n', StringOffset);
+    if (End == StringRef::npos || End < 1 || StringTable[End - 1] != '/')
+      return malformedError("nested archive reference: string table at offset " +
+                            Twine(StringOffset) + " not terminated");
+    InnerPath = StringTable.slice(StringOffset, End - 1);
+  } else {
+    InnerPath = StringTable.begin() + StringOffset;
+  }
+
+  // Resolve the inner archive path relative to the outer archive's directory.
+  std::string ResolvedPath;
+  if (sys::path::is_absolute(InnerPath)) {
+    ResolvedPath = std::string(InnerPath);
+  } else {
+    SmallString<128> FullPath = sys::path::parent_path(
+        Parent->getMemoryBufferRef().getBufferIdentifier());
+    sys::path::append(FullPath, InnerPath);
+    ResolvedPath = std::string(FullPath);
+  }
+
+  // Open (or fetch from cache) the inner archive.
+  Expected<Archive *> InnerArchiveOrErr = Parent->getNestedArchive(ResolvedPath);
+  if (!InnerArchiveOrErr)
+    return InnerArchiveOrErr.takeError();
+  Archive *InnerArchive = *InnerArchiveOrErr;
+
+  // Validate that the member header offset is within the inner archive.
+  if (MemberOffset >= InnerArchive->getData().size())
+    return malformedError(
+        "nested archive reference: member offset " + Twine(MemberOffset) +
+        " past the end of inner archive '" + ResolvedPath + "' (size " +
+        Twine(InnerArchive->getData().size()) + ")");
+
+  // Construct the Child at the given offset within the inner archive.
+  const char *Loc = InnerArchive->getData().begin() + MemberOffset;
+  Error Err = Error::success();
+  Child C(InnerArchive, Loc, &Err);
+  if (Err)
+    return std::move(Err);
+
+  // Validate that the member's data fits within the inner archive. This
+  // prevents out-of-bounds reads on truncated or malicious archives.
+  Expected<uint64_t> SizeOrErr = C.getSize();
+  if (!SizeOrErr)
+    return SizeOrErr.takeError();
+  uint64_t DataOffset = C.getDataOffset();
+  uint64_t DataSize = *SizeOrErr;
+  if (DataOffset + DataSize > InnerArchive->getData().size())
+    return malformedError(
+        "nested archive reference: member data at offset " +
+        Twine(DataOffset) + " with size " + Twine(DataSize) +
+        " extends past the end of inner archive '" + ResolvedPath + "' (size " +
+        Twine(InnerArchive->getData().size()) + ")");
+
+  return C;
+}
+
+Expected<std::optional<std::pair<std::string, uint64_t>>>
+Archive::Child::getNestedReferenceInfo() const {
+  Expected<StringRef> RawNameOrErr = getRawName();
+  if (!RawNameOrErr)
+    return RawNameOrErr.takeError();
+  Expected<std::optional<std::pair<uint64_t, uint64_t>>> ParsedOrErr =
+      parseNestedMemberName(*RawNameOrErr);
+  if (!ParsedOrErr)
+    return ParsedOrErr.takeError();
+  if (!ParsedOrErr->has_value())
+    return std::nullopt;
+  auto [StringOffset, MemberOffset] = **ParsedOrErr;
+
+  StringRef StringTable = Parent->getStringTable();
+  if (StringOffset >= StringTable.size())
+    return malformedError("nested archive reference: string table offset " +
+                          Twine(StringOffset) +
+                          " past the end of the string table");
+
+  StringRef InnerPath;
+  if (Parent->kind() == Archive::K_GNU || Parent->kind() == Archive::K_GNU64) {
+    size_t End = StringTable.find('\n', StringOffset);
+    if (End == StringRef::npos || End < 1 || StringTable[End - 1] != '/')
+      return malformedError("nested archive reference: string table at offset " +
+                            Twine(StringOffset) + " not terminated");
+    InnerPath = StringTable.slice(StringOffset, End - 1);
+  } else {
+    InnerPath = StringTable.begin() + StringOffset;
+  }
+
+  return std::make_pair(std::string(InnerPath), MemberOffset);
+}
+
+Expected<Archive *> Archive::getNestedArchive(StringRef Path) const {
+  auto It = NestedArchives.find(Path.str());
+  if (It != NestedArchives.end())
+    return It->second.get();
+
+  ErrorOr<std::unique_ptr<MemoryBuffer>> BufOrErr =
+      MemoryBuffer::getFile(Path, /*IsText=*/false,
+                            /*RequiresNullTerminator=*/false);
+  if (std::error_code EC = BufOrErr.getError())
+    return errorCodeToError(EC);
+
+  NestedArchiveBuffers[Path.str()] = std::move(*BufOrErr);
+
+  Error Err = Error::success();
+  auto InnerArchive = std::make_unique<Archive>(
+      NestedArchiveBuffers[Path.str()]->getMemBufferRef(), Err);
+  if (Err)
+    return std::move(Err);
+
+  Archive *Result = InnerArchive.get();
+  NestedArchives[Path.str()] = std::move(InnerArchive);
+  return Result;
+}
+
 Expected<std::string> Archive::Child::getFullName() const {
   Expected<bool> isThin = isThinMember();
   if (!isThin)
     return isThin.takeError();
   assert(isThin.get());
+
+  // For nested archive references (/N:M), the full name is the path of the
+  // inner archive followed by the member name in parentheses, matching how
+  // GNU tools display nested members.
+  Expected<bool> IsNestedOrErr = isNestedMember();
+  if (!IsNestedOrErr)
+    return IsNestedOrErr.takeError();
+  if (*IsNestedOrErr) {
+    Expected<Child> NestedOrErr = getNestedMember();
+    if (!NestedOrErr)
+      return NestedOrErr.takeError();
+    Expected<StringRef> NestedNameOrErr = NestedOrErr->getName();
+    if (!NestedNameOrErr)
+      return NestedNameOrErr.takeError();
+    Expected<StringRef> RawNameOrErr = getRawName();
+    if (!RawNameOrErr)
+      return RawNameOrErr.takeError();
+    // Extract the inner archive path from the /N:M reference.
+    auto ParsedOrErr = parseNestedMemberName(*RawNameOrErr);
+    if (!ParsedOrErr || !ParsedOrErr->has_value())
+      return malformedError("invalid nested archive reference");
+    uint64_t StringOffset = (*ParsedOrErr)->first;
+    StringRef StringTable = Parent->getStringTable();
+    StringRef InnerPath;
+    if (Parent->kind() == Archive::K_GNU ||
+        Parent->kind() == Archive::K_GNU64) {
+      size_t End = StringTable.find('\n', StringOffset);
+      InnerPath = StringTable.slice(StringOffset, End - 1);
+    } else {
+      InnerPath = StringTable.begin() + StringOffset;
+    }
+    return (InnerPath + "(" + *NestedNameOrErr + ")").str();
+  }
+
   Expected<StringRef> NameOrErr = getName();
   if (!NameOrErr)
     return NameOrErr.takeError();
@@ -718,6 +933,17 @@ Expected<std::string> Archive::Child::getFullName() const {
 }
 
 Expected<StringRef> Archive::Child::getBuffer() const {
+  // For nested archive references (/N:M), resolve through the inner archive.
+  Expected<bool> IsNestedOrErr = isNestedMember();
+  if (!IsNestedOrErr)
+    return IsNestedOrErr.takeError();
+  if (*IsNestedOrErr) {
+    Expected<Child> NestedOrErr = getNestedMember();
+    if (!NestedOrErr)
+      return NestedOrErr.takeError();
+    return NestedOrErr->getBuffer();
+  }
+
   Expected<bool> isThinOrErr = isThinMember();
   if (!isThinOrErr)
     return isThinOrErr.takeError();
@@ -773,6 +999,20 @@ uint64_t Archive::Child::getChildOffset() const {
 }
 
 Expected<StringRef> Archive::Child::getName() const {
+  // For nested archive references (/N:M), resolve to the actual member name
+  // inside the referenced inner archive. The returned StringRef points into
+  // the inner archive's cached buffer, which remains valid for the lifetime
+  // of the parent Archive.
+  Expected<bool> IsNestedOrErr = isNestedMember();
+  if (!IsNestedOrErr)
+    return IsNestedOrErr.takeError();
+  if (*IsNestedOrErr) {
+    Expected<Child> NestedOrErr = getNestedMember();
+    if (!NestedOrErr)
+      return NestedOrErr.takeError();
+    return NestedOrErr->getName();
+  }
+
   Expected<uint64_t> RawSizeOrErr = getRawSize();
   if (!RawSizeOrErr)
     return RawSizeOrErr.takeError();

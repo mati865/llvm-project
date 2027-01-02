@@ -341,6 +341,15 @@ printMemberHeader(raw_ostream &Out, uint64_t Pos, raw_ostream &StringTable,
   if (isZOSArchive(Kind))
     return printZOSMemberHeader(Out, MemberName, ModTime, M.UID, M.GID, M.Perms,
                                 Size);
+  // GNU /N:M nested archive reference in a thin archive. The member name is
+  // already formatted as /N:M (where N is the string table offset of the
+  // inner archive path and M is the member offset inside the inner archive).
+  // Write it directly as the header name field; no data follows the header.
+  if (Thin && M.IsNestedReference) {
+    printWithSpacePadding(Out, MemberName, 16);
+    printRestOfMemberHeader(Out, ModTime, M.UID, M.GID, M.Perms, Size);
+    return;
+  }
   if (!useStringTable(Thin, MemberName))
     return printGNUSmallMemberHeader(Out, MemberName, ModTime, M.UID, M.GID,
                                      M.Perms, Size);
@@ -992,6 +1001,27 @@ computeMemberData(raw_ostream &StringTable, raw_ostream &SymNames,
   uint64_t PrevOffset = 0;
   uint64_t NextMemHeadPadSize = 0;
 
+  // Pre-process GNU /N:M nested archive references for thin archives.
+  // Add each inner archive's path to the string table (deduplicated) and
+  // pre-format the /N:M member name for each nested reference member.
+  std::vector<std::string> NestedMemberNames(NewMembers.size());
+  if (Thin) {
+    StringMap<uint64_t> NestedPathOffsets;
+    for (size_t I = 0; I < NewMembers.size(); ++I) {
+      const NewArchiveMember &M = NewMembers[I];
+      if (!M.IsNestedReference)
+        continue;
+      auto Insertion = NestedPathOffsets.insert({M.NestedArchivePath, 0});
+      if (Insertion.second) {
+        Insertion.first->second = StringTable.tell();
+        StringTable << M.NestedArchivePath << "/\n";
+      }
+      uint64_t NamePos = Insertion.first->second;
+      NestedMemberNames[I] =
+          ("/" + Twine(NamePos) + ":" + Twine(M.NestedMemberOffset)).str();
+    }
+  }
+
   for (uint32_t Index = 0, MemberIndex = 0; Index < Ret.size(); ++Index) {
     MemberData &D = Ret[Index];
     const NewArchiveMember *M = &NewMembers[MemberIndex];
@@ -1014,6 +1044,10 @@ computeMemberData(raw_ostream &StringTable, raw_ostream &SymNames,
         isDarwin(Kind) ? offsetToAlignment(D.Data.size(), Align(8)) : 0;
 
     StringRef MemberName = D.HybridName.size() ? D.HybridName : M->MemberName;
+    if (Thin && M->IsNestedReference) {
+      size_t MemberIdx = M - NewMembers.data();
+      MemberName = NestedMemberNames[MemberIdx];
+    }
 
     // z/OS stores long member names inline using their exact byte length.
     // Include the inline name when computing alignment.

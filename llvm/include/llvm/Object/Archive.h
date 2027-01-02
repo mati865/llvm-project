@@ -24,6 +24,7 @@
 #include "llvm/Support/MemoryBuffer.h"
 #include <cassert>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <vector>
@@ -214,6 +215,25 @@ public:
     uint16_t StartOfFile;
 
     Expected<bool> isThinMember() const;
+
+    /// Returns true if this member is a GNU nested archive reference
+    /// (a thin archive member whose name has the form /N:M, where N is the
+    /// string table offset of the inner archive path and M is the byte offset
+    /// of the member header inside that inner archive).
+    Expected<bool> isNestedMember() const;
+
+    /// Resolves a /N:M nested member reference to the corresponding Child
+    /// inside the referenced inner archive. The inner archive is opened
+    /// relative to the directory containing this (outer) archive and cached
+    /// in the parent Archive.
+    Expected<Child> getNestedMember() const;
+
+    /// If this member is a GNU /N:M nested archive reference, returns the
+    /// inner archive path (as stored in the string table) and the member
+    /// header offset inside the inner archive. Returns std::nullopt if this
+    /// is not a nested reference.
+    Expected<std::optional<std::pair<std::string, uint64_t>>>
+    getNestedReferenceInfo() const;
 
   public:
     LLVM_ABI Child(const Archive *Parent, const char *Start, Error *Err);
@@ -462,6 +482,18 @@ private:
   unsigned Format : 3;
   unsigned IsThin : 1;
   mutable std::vector<std::unique_ptr<MemoryBuffer>> ThinBuffers;
+
+  // Cache of inner archives referenced by GNU /N:M nested member names in
+  // thin archives. Keyed by the resolved path of the inner archive.
+  // Buffers are stored separately to guarantee the Archive objects (and the
+  // StringRefs into them) remain valid for the lifetime of this Archive.
+  mutable std::map<std::string, std::unique_ptr<MemoryBuffer>>
+      NestedArchiveBuffers;
+  mutable std::map<std::string, std::unique_ptr<Archive>> NestedArchives;
+
+  /// Returns the cached inner archive for the given path, opening it on
+  /// first use. The path is resolved relative to this archive's directory.
+  Expected<Archive *> getNestedArchive(StringRef Path) const;
 };
 
 class BigArchive : public Archive {

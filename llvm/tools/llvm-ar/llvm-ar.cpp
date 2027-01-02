@@ -758,6 +758,29 @@ static void performReadOperation(ArchiveOperation Operation,
 static void addChildMember(std::vector<NewArchiveMember> &Members,
                            const object::Archive::Child &M,
                            bool FlattenArchive = false) {
+  // Preserve GNU /N:M nested archive references when copying members from an
+  // existing thin archive, instead of resolving and re-embedding them.
+  if (Thin) {
+    Expected<std::optional<std::pair<std::string, uint64_t>>> NestedInfoOrErr =
+        M.getNestedReferenceInfo();
+    failIfError(NestedInfoOrErr.takeError());
+    if (NestedInfoOrErr->has_value()) {
+      auto &[InnerPath, MemberOffset] = **NestedInfoOrErr;
+      Expected<NewArchiveMember> NMOrErr =
+          NewArchiveMember::getOldMember(M, Deterministic);
+      failIfError(NMOrErr.takeError());
+      StringSaver Saver(Alloc);
+      NMOrErr->IsNestedReference = true;
+      NMOrErr->NestedArchivePath = InnerPath;
+      NMOrErr->NestedMemberOffset = MemberOffset;
+      Expected<StringRef> NameOrErr = M.getName();
+      failIfError(NameOrErr.takeError());
+      NMOrErr->MemberName = Saver.save(*NameOrErr);
+      Members.push_back(std::move(*NMOrErr));
+      return;
+    }
+  }
+
   Expected<NewArchiveMember> NMOrErr =
       NewArchiveMember::getOldMember(M, Deterministic);
   failIfError(NMOrErr.takeError());
@@ -835,7 +858,6 @@ static void addMember(std::vector<NewArchiveMember> &Members,
   if (FlattenArchive &&
       identify_magic(NM.Buf->getBuffer()) == file_magic::archive) {
     object::Archive &Lib = readLibrary(FileName);
-    // When creating thin archives, only flatten if the member is also thin.
     if (!Thin || Lib.isThin()) {
       Error Err = Error::success();
       // Only Thin archives are recursively flattened.
@@ -844,6 +866,41 @@ static void addMember(std::vector<NewArchiveMember> &Members,
       failIfError(std::move(Err));
       return;
     }
+
+    // Creating a thin archive from a regular (non-thin) archive: emit GNU
+    // /N:M nested member references instead of embedding the archive file.
+    // Each member of the inner archive becomes a /N:M reference in the outer
+    // thin archive, where N is the string table offset of the inner archive's
+    // path and M is the member header offset inside the inner archive.
+    StringSaver Saver(Alloc);
+    std::string NestedPath;
+    if (sys::path::is_absolute(FileName)) {
+      NestedPath = sys::path::convert_to_slash(FileName);
+    } else {
+      Expected<std::string> PathOrErr =
+          computeArchiveRelativePath(ArchiveName, FileName);
+      NestedPath = PathOrErr ? *PathOrErr
+                             : sys::path::convert_to_slash(FileName);
+    }
+
+    Error Err = Error::success();
+    for (auto &Child : Lib.children(Err)) {
+      Expected<NewArchiveMember> NMOrErr =
+          NewArchiveMember::getOldMember(Child, Deterministic);
+      failIfError(NMOrErr.takeError());
+      NewArchiveMember &NestedNM = *NMOrErr;
+      NestedNM.IsNestedReference = true;
+      NestedNM.NestedArchivePath = NestedPath;
+      NestedNM.NestedMemberOffset = Child.getChildOffset();
+      // Use the child's name as the member name (used for display and
+      // symbol table purposes; the actual header name is /N:M).
+      Expected<StringRef> ChildNameOrErr = Child.getName();
+      failIfError(ChildNameOrErr.takeError());
+      NestedNM.MemberName = Saver.save(*ChildNameOrErr);
+      Members.push_back(std::move(NestedNM));
+    }
+    failIfError(std::move(Err));
+    return;
   }
   Members.push_back(std::move(NM));
 }
